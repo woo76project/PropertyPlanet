@@ -48,11 +48,55 @@ class CreditSearchTests(unittest.TestCase):
         self.assertEqual(response.json()["balance"], 1)
         self.assertTrue(response.json()["charged"])
         self.assertEqual(response.json()["pagination"]["next_before_id"], 20)
-        calls = self.execute.call_args_list
+        calls = [call for call in self.execute.call_args_list if not call.args[0].startswith("SET LOCAL")]
         self.assertIn("FOR UPDATE", calls[0].args[0])
         self.assertIn("credit_balance = credit_balance - 1", calls[5].args[0])
         self.assertIn("INSERT INTO credit_searches", calls[6].args[0])
         self.assertIn("id <= %s", calls[4].args[0])
+
+    def test_multiword_search_retains_credit_charge_and_scope(self):
+        self.new_search()
+        def run(query, *values):
+            if "ORDER BY id DESC" in query:
+                raise psycopg.errors.QueryCanceled()
+            return self.execute.return_value
+        self.execute.side_effect = run
+        response = self.post(search="ahmad shabian")
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.json()["charged"])
+        query = next(call.args[0] for call in self.execute.call_args_list if "FROM properties WHERE" in call.args[0] and "id + 0" in call.args[0])
+        self.assertIn("ORDER BY (id + 0) DESC", query)
+        self.assertIn("id <= %s", query)
+
+    def test_builder_only_search_keeps_ordering_and_credit_protection(self):
+        self.new_search()
+        def run(query, *values):
+            if "ORDER BY id DESC" in query:
+                raise psycopg.errors.QueryCanceled()
+            return self.execute.return_value
+        self.execute.side_effect = run
+        response = self.post(search="", filters={"match": "all", "conditions": [
+            {"field": "owner_name", "operator": "contains", "value": "rareclue"}
+        ]})
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.json()["charged"])
+        query = next(call.args[0] for call in self.execute.call_args_list if "FROM properties WHERE" in call.args[0] and "id + 0" in call.args[0])
+        self.assertIn("ORDER BY (id + 0) DESC", query)
+        self.assertIn("id <= %s", query)
+
+    def test_search_timeout_rolls_back_without_debit(self):
+        self.new_search()
+        def run(query, *values):
+            if "FROM properties WHERE" in query:
+                raise psycopg.errors.QueryCanceled("private query text")
+            return self.execute.return_value
+        self.execute.side_effect = run
+        response = self.post(search="ahmad shabian")
+        self.assertEqual(response.status_code, 504)
+        self.assertIn("more specific clue", response.json()["detail"])
+        self.assertNotIn("private", response.text)
+        self.assertFalse(any("credit_balance = credit_balance - 1" in call.args[0] for call in self.execute.call_args_list))
+        self.assertIsNotNone(self.connect.return_value.__exit__.call_args.args[0])
 
     def test_empty_200_never_deducts_or_records_a_paid_search(self):
         self.new_search()
@@ -100,7 +144,7 @@ class CreditSearchTests(unittest.TestCase):
     def test_suspension_recheck_blocks_even_an_existing_search(self):
         self.execute.return_value.fetchone.return_value = {**self.user, "status": "Suspended"}
         self.assertEqual(self.post().status_code, 403)
-        self.assertEqual(self.execute.call_count, 1)
+        self.assertEqual(self.execute.call_count, 2)
 
     def test_admin_search_is_free(self):
         self.execute.return_value.fetchone.side_effect = [{**self.user, "role": "Admin"}, {"max_id": 20}]

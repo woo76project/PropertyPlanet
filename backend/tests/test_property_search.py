@@ -1,7 +1,8 @@
 import json
+import psycopg
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
@@ -10,7 +11,7 @@ from pydantic import SecretStr
 from app.auth import require_complete_profile
 from app.auth import require_admin
 from app.main import app
-from app.property_search import builder_clause, quick_search_clause
+from app.property_search import builder_clause, quick_search_clause, search_order_clause, fetch_property_rows
 
 
 def builder(*rows, match="all"):
@@ -28,6 +29,37 @@ class PropertySearchTests(unittest.TestCase):
 
     def tearDown(self):
         app.dependency_overrides.clear()
+
+    def test_phrase_search_filters_before_sorting_and_keeps_literal_matching(self):
+        self.assertEqual(search_order_clause("ahmad shabian"), "(id + 0) DESC")
+        self.assertEqual(search_order_clause(" 吉隆坡 地址 "), "(id + 0) DESC")
+        for search in (None, "", "a", "ab", "a b", "%%% ___"):
+            self.assertEqual(search_order_clause(search), "id DESC")
+        clause, values = quick_search_clause(" ahmad shabian%_ ")
+        self.assertEqual(values, ["%ahmad shabian!%!_%"] * 6)
+        self.assertEqual(clause.count(" OR "), 5)
+
+    def test_phrase_search_routes_keep_cursor_limit_and_private_preview_boundary(self):
+        for endpoint, dependency in (("/properties", require_admin), ("/properties/preview", require_complete_profile)):
+            app.dependency_overrides[dependency] = lambda: {"id": 2, "role": "Admin"}
+            with patch("app.properties.get_settings", return_value=SimpleNamespace(db_url=SecretStr("unused"))), patch("app.properties.psycopg.connect") as connect:
+                execute = connect.return_value.__enter__.return_value.execute
+                execute.return_value.fetchall.return_value = []
+                def run(query, *values):
+                    if "ORDER BY id DESC" in query:
+                        raise psycopg.errors.QueryCanceled()
+                    return execute.return_value
+                execute.side_effect = run
+                response = TestClient(app).get(endpoint, params={"search": "ahmad shabian", "before_id": 99, "limit": 20})
+                self.assertEqual(response.status_code, 200)
+                query, values = execute.call_args.args
+                self.assertIn("ORDER BY (id + 0) DESC LIMIT %s", query)
+                self.assertIn("id < %s", query)
+                self.assertEqual(values[-2:], (99, 21))
+                self.assertEqual(execute.call_args_list[0].args[0], "SET LOCAL statement_timeout = '15s'")
+                if endpoint.endswith("preview"):
+                    self.assertNotIn("phone_01", query)
+            app.dependency_overrides.clear()
 
     def test_literals_operators_and_parameterized_values(self):
         clause, values = builder_clause(builder(
@@ -139,6 +171,11 @@ class PropertySearchTests(unittest.TestCase):
             with patch("app.properties.get_settings", return_value=SimpleNamespace(db_url=SecretStr("unused"))), patch("app.properties.psycopg.connect") as connect:
                 execute = connect.return_value.__enter__.return_value.execute
                 execute.return_value.fetchall.return_value = []
+                def run(query, *values):
+                    if "ORDER BY id DESC" in query:
+                        raise psycopg.errors.QueryCanceled()
+                    return execute.return_value
+                execute.side_effect = run
                 response = TestClient(app).get(endpoint, params={"filters": builder(
                     ("address", "contains", "Damansara"), ("address", "contains", "Jalan"), match="any"),
                     "before_id": 99, "limit": 20})
@@ -157,3 +194,49 @@ class PropertySearchTests(unittest.TestCase):
         with patch("app.properties.psycopg.connect") as connect:
             connect.return_value.__enter__.return_value.execute.return_value.fetchone.return_value = None
             self.assertEqual(client.get("/properties", params={"filters": builder(("owner_name", "equals", "Ng"))}).status_code, 403)
+
+    def test_single_word_phone_ic_and_builder_ordering(self):
+        for clue in ("ABC", "601123456789", "900101011234", "Damansara", "internalnote"):
+            self.assertEqual(search_order_clause(clue), "(id + 0) DESC")
+        for field in ("owner_name", "address"):
+            for operator in ("contains", "equals", "starts_with", "ends_with"):
+                self.assertEqual(search_order_clause(None, builder((field, operator, "rareclue"))), "(id + 0) DESC")
+                self.assertEqual(search_order_clause(None, builder((field, operator, "w"))), "id DESC")
+        rows = (("owner_name", "contains", "w"), ("address", "contains", "rareclue"))
+        self.assertEqual(search_order_clause(None, builder(*rows, match="all")), "(id + 0) DESC")
+        self.assertEqual(search_order_clause(None, builder(*rows, match="any")), "id DESC")
+        self.assertEqual(search_order_clause("rareclue", builder(*rows, match="any")), "(id + 0) DESC")
+
+    def test_builder_routes_filter_before_sorting_without_private_preview_columns(self):
+        for endpoint, dependency in (("/properties", require_admin), ("/properties/preview", require_complete_profile)):
+            app.dependency_overrides[dependency] = lambda: {"id": 2, "role": "Admin"}
+            with patch("app.properties.psycopg.connect") as connect:
+                execute = connect.return_value.__enter__.return_value.execute
+                execute.return_value.fetchall.return_value = []
+                def run(query, *values):
+                    if "ORDER BY id DESC" in query:
+                        raise psycopg.errors.QueryCanceled()
+                    return execute.return_value
+                execute.side_effect = run
+                response = TestClient(app).get(endpoint, params={"filters": builder(("owner_name", "contains", "rareclue")), "before_id": 99})
+            self.assertEqual(response.status_code, 200)
+            query, values = execute.call_args.args
+            self.assertIn("ORDER BY (id + 0) DESC LIMIT %s", query)
+            self.assertIn("id < %s", query)
+            self.assertEqual(values, ("%rareclue%", 99, 21))
+            if endpoint.endswith("preview"):
+                self.assertNotIn("phone_01", query)
+                self.assertNotIn("ic_number", query)
+                self.assertNotIn("remark", query)
+            app.dependency_overrides.clear()
+
+    def test_common_clue_keeps_fast_ordered_page_without_filter_first_query(self):
+        connection = MagicMock()
+        connection.execute.return_value.fetchall.return_value = [{"id": 42}]
+        query = "SELECT id FROM properties WHERE phone_01 ILIKE %s ORDER BY (id + 0) DESC LIMIT %s"
+        self.assertEqual(fetch_property_rows(connection, query, ("%601%", 21)), [{"id": 42}])
+        connection.transaction.assert_called_once_with(force_rollback=True)
+        self.assertEqual(connection.execute.call_count, 2)
+        self.assertIn("250ms", connection.execute.call_args_list[0].args[0])
+        self.assertIn("ORDER BY id DESC", connection.execute.call_args.args[0])
+        self.assertEqual(connection.execute.call_args.args[1], ("%601%", 21))
