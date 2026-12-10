@@ -109,3 +109,56 @@ for a production performance claim. Distinguish SQL execution time from Render
 or Neon cold starts and frontend authentication/membership round trips.
 
 Reference: https://www.postgresql.org/docs/current/pgtrgm.html
+
+
+## Large-table summary and search execution (10 December 2026)
+
+`GET /properties/summary` is Admin-only and reads `pg_class.reltuples`, using the
+OID resolved from `properties` rather than matching a potentially ambiguous table
+name. It returns `{ "total": 1784998, "estimated": true }` (example only).
+An unanalyzed table returns a null total. The UI labels this **Estimated total
+properties**. This avoids an exact full-table/index count on each page visit.
+The estimate can lag imports/deletes until PostgreSQL updates its statistics;
+this is not an exact inventory counter. No statistics refresh runs in the request.
+The catalog query has a five-second statement timeout.
+
+All Admin quick-search fields (name, address, both phones, IC, remark), free
+address quick search, and name/address builders share the same execution helper.
+A clue containing three consecutive letters/digits enables a filter-first
+fallback, including single-word names, phone numbers and IC numbers. For AND
+builders, one such clue can narrow results; for OR builders every branch must
+have one, unless a separate quick-search predicate narrows the whole query.
+One-character searches are still permitted. Without extractable trigrams they
+can require scanning many entries; they retain ordinary ordered paging and the
+15-second search statement timeout.
+
+For eligible queries, first try ordinary `ORDER BY id DESC` with a 250ms
+statement budget inside a read-only savepoint. Common clues can immediately fill
+a page this way. Always roll back that savepoint to restore the surrounding
+transaction's statement timeout. On QueryCanceled only, retry the identical
+predicate, cursor and LIMIT using `ORDER BY (id + 0) DESC`, under the outer 15s
+statement budget. This removes the direct PK ordering shortcut and lets the
+planner filter using GIN before sorting. It does not force an index. If both
+attempts time out, return 504. The paid search's account lock remains outside the
+savepoint; debit happens only after a successful query with matches. This is a
+server-side read-plan fallback, not a retry of the credit-charge HTTP request.
+No clue splitting or matching semantics changed.
+
+Read-only staging verification used an estimated 1,784,998 rows and existing six
+GIN indexes. Original ordered Admin queries for representative full name,
+address, phone and IC values each exceeded a 2s test cap. The final helper took
+432ms, 391ms, 354ms and 348ms respectively, including database round trips.
+A common three-character phone prefix took 76ms with the helper (forcing the
+expression sort alone took 1545ms). Builder AND/OR samples took 216ms/159ms.
+The catalog lookup round trip took 122ms. These are individual warm-cache
+staging observations, not a load test or a 55-million-row production benchmark.
+The latest staging row had no remark; a separate nonempty remark sample was
+checked successfully. Staging had no usable second-phone values, so that branch
+has query-construction coverage but no representative live performance result.
+Real savepoint checks confirmed that both paths restored the outer timeout and
+left the surrounding transaction usable.
+
+Deploy backend and frontend together for the estimated-count response contract.
+No schema migration or new index is required by this code change. Confirm that
+production actually has the required existing trigram indexes before drawing
+production performance conclusions; the staging indexes do not prove that.
