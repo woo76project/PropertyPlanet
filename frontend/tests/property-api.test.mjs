@@ -48,7 +48,7 @@ test("builder accepts five names plus five addresses and rejects a sixth in eith
 });
 
 test("total properties uses the authenticated summary endpoint without page filters", async () => {
-  const calls = mockResponses([{ total: 500123 }]);
+  const calls = mockResponses([{ total: 500123, estimated: true }]);
   assert.equal(await loadPropertyTotal("admin-token"), 500123);
   assert.equal(calls[0].url.pathname, "/properties/summary");
   assert.equal(calls[0].url.search, "");
@@ -56,10 +56,12 @@ test("total properties uses the authenticated summary endpoint without page filt
 });
 
 test("property totals accept zero and reject unavailable or malformed counts", async () => {
-  mockResponses([{ total: 0 }]);
+  mockResponses([{ total: 0, estimated: true }]);
   assert.equal(await loadPropertyTotal("token"), 0);
-  for (const total of [-1, "500000", 1.5, null]) {
-    mockResponses([{ total }]);
+  mockResponses([{ total: null, estimated: true }]);
+  assert.equal(await loadPropertyTotal("token"), null);
+  for (const total of [-1, "500000", 1.5, undefined]) {
+    mockResponses([{ total, estimated: true }]);
     await assert.rejects(loadPropertyTotal("token"), /count could not be loaded/);
   }
 });
@@ -87,7 +89,8 @@ test("free users request only previews and private fields are excluded from resu
     assert.equal(options.credentials, "omit");
     assert.equal(options.cache, "no-store");
     assert.equal(options.redirect, "error");
-    assert.equal(options.signal, signal);
+    assert.ok(options.signal instanceof AbortSignal);
+    assert.equal(options.signal.aborted, false);
   }
 });
 
@@ -267,4 +270,62 @@ test("invalid record IDs never produce mutation requests", async () => {
   await assert.rejects(deleteProperty("sample-token", -1), /Invalid property ID/);
   await assert.rejects(saveProperty("sample-token", normalizePropertyData(inputs), 0), /Invalid property ID/);
   assert.equal(calls.length, 0);
+});
+
+async function flushPropertyTasks() { for (let i = 0; i < 50; i++) await Promise.resolve(); }
+
+test("multiword quick search is sent intact with its cursor", async () => {
+  const calls = mockResponses([{ ...profile, role: "Admin" }, page]);
+  await loadPropertyPage("token", { ...query, search: "ahmad shabian", beforeId: 99 });
+  assert.equal(calls[1].url.searchParams.get("search"), "ahmad shabian");
+  assert.equal(calls[1].url.searchParams.get("before_id"), "99");
+});
+
+test("a hung property search times out, aborts fetch, and does not retry a paid request", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  process.env.NEXT_PUBLIC_API_URL = "https://example.invalid";
+  const calls = [];
+  globalThis.fetch = (url, options) => {
+    calls.push({ url, options });
+    if (calls.length === 1) return Promise.resolve(Response.json(profile));
+    if (calls.length === 2) return Promise.resolve(Response.json({ balance: 2, unlimited: false }));
+    return new Promise(() => {});
+  };
+  const result = loadPropertyPage("token", { ...query, search: "ahmad shabian", searchId: "same-request" });
+  const checked = assert.rejects(result, (error) => error instanceof PropertyApiError && error.status === 504);
+  await flushPropertyTasks();
+  assert.equal(calls.length, 3);
+  t.mock.timers.tick(30_000);
+  await checked;
+  assert.equal(calls[2].options.signal.aborted, true);
+  assert.equal(calls.length, 3);
+  assert.equal(JSON.parse(calls[2].options.body).request_id, "same-request");
+});
+
+test("a stalled response body is covered by the property request deadline", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  process.env.NEXT_PUBLIC_API_URL = "https://example.invalid";
+  globalThis.fetch = async () => ({ ok: true, json: () => new Promise(() => {}) });
+  const checked = assert.rejects(loadPropertyTotal("token"), (error) => error.status === 504);
+  await flushPropertyTasks(); t.mock.timers.tick(30_000);
+  await checked;
+});
+
+test("switching away cancels a pending property request without awaiting its deadline", async () => {
+  process.env.NEXT_PUBLIC_API_URL = "https://example.invalid";
+  let requestSignal;
+  globalThis.fetch = (_, options) => { requestSignal = options.signal; return new Promise(() => {}); };
+  const controller = new AbortController();
+  const checked = assert.rejects(loadPropertyTotal("token", controller.signal), { name: "AbortError" });
+  await flushPropertyTasks(); controller.abort(); await checked;
+  assert.equal(requestSignal.aborted, true);
+});
+
+test("an already cancelled property request never calls fetch", async () => {
+  process.env.NEXT_PUBLIC_API_URL = "https://example.invalid";
+  let calls = 0;
+  globalThis.fetch = () => { calls++; throw new Error("Cancelled"); };
+  const controller = new AbortController(); controller.abort();
+  await assert.rejects(loadPropertyTotal("token", controller.signal), { name: "AbortError" });
+  assert.equal(calls, 0);
 });
