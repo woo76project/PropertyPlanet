@@ -51,6 +51,8 @@ app.add_middleware(
 async def database_error_handler(request: Request, error: psycopg.Error):
     # Never put raw connection errors, SQL parameters, or credentials in the response/log.
     logging.getLogger(__name__).error("Database operation failed (%s)", type(error).__name__)
+    if isinstance(error, psycopg.errors.QueryCanceled):
+        return JSONResponse(status_code=504, content={"detail": "The search took too long. Try a more specific clue."})
     return JSONResponse(status_code=503, content={"detail": "Database is temporarily unavailable"})
 
 

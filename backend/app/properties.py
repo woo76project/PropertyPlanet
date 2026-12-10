@@ -12,7 +12,7 @@ from app.auth import require_admin
 from app.audit import record_audit
 from app.credits import balance_for
 from app.core.config import get_settings
-from app.property_search import SearchBuilder, builder_clause, quick_search_clause
+from app.property_search import SearchBuilder, builder_clause, quick_search_clause, search_order_clause, fetch_property_rows
 from app.search_rate_limit import require_preview_search, require_credit_search
 
 router = APIRouter(prefix="/properties", tags=["Properties"])
@@ -46,8 +46,14 @@ def property_summary(user: dict = Depends(require_admin)):
     with psycopg.connect(
         settings.db_url.get_secret_value(), row_factory=dict_row, connect_timeout=15
     ) as connection:
-        total = connection.execute("SELECT COUNT(*) AS total FROM properties").fetchone()["total"]
-    return {"total": total}
+        connection.execute("SET LOCAL statement_timeout = '5s'")
+        # Catalog lookup only: COUNT(*) scans millions of entries on every visit.
+        # -1 means PostgreSQL has not collected a usable estimate yet.
+        row = connection.execute(
+            "SELECT CASE WHEN reltuples < 0 THEN NULL ELSE reltuples::bigint END AS total "
+            "FROM pg_class WHERE oid = 'properties'::regclass"
+        ).fetchone()
+    return {"total": row["total"], "estimated": True}
 
 
 @router.get("")
@@ -76,14 +82,15 @@ def list_properties(
     query = (
         "SELECT id, owner_name, phone_01, phone_02, ic_number, "
         "address, remark, created_by, updated_by, created_at, updated_at "
-        "FROM properties" + where + " ORDER BY id DESC LIMIT %s"
+        "FROM properties" + where + " ORDER BY " + search_order_clause(search, filters) + " LIMIT %s"
     )
     settings = get_settings()
     with psycopg.connect(
         settings.db_url.get_secret_value(), row_factory=dict_row, connect_timeout=15
     ) as connection:
+        connection.execute("SET LOCAL statement_timeout = '15s'")
         # One extra row tells us if another page exists without counting all rows.
-        rows = connection.execute(query, (*values, limit + 1)).fetchall()
+        rows = fetch_property_rows(connection, query, (*values, limit + 1))
 
     has_more = len(rows) > limit
     results = rows[:limit]
@@ -122,12 +129,13 @@ def preview_properties(
         values.append(before_id)
     where = " WHERE " + " AND ".join(conditions) if conditions else ""
     query = ("SELECT id, owner_name, address FROM properties"
-             + where + " ORDER BY id DESC LIMIT %s")
+             + where + " ORDER BY " + search_order_clause(search, filters) + " LIMIT %s")
     settings = get_settings()
     with psycopg.connect(
         settings.db_url.get_secret_value(), row_factory=dict_row, connect_timeout=15,
     ) as connection:
-        rows = connection.execute(query, (*values, limit + 1)).fetchall()
+        connection.execute("SET LOCAL statement_timeout = '15s'")
+        rows = fetch_property_rows(connection, query, (*values, limit + 1))
     has_more = len(rows) > limit
     # Explicit allowlist also prevents future SELECT changes leaking private fields.
     fields = ("id", "owner_name", "address")
@@ -166,6 +174,7 @@ def search_with_credit(data: CreditSearchRequest, user: dict = Depends(require_c
         conditions.append(clause)
         values.extend(parameters)
     with psycopg.connect(get_settings().db_url.get_secret_value(), row_factory=dict_row, connect_timeout=15) as connection:
+        connection.execute("SET LOCAL statement_timeout = '15s'")
         # Serialize every credit grant/spend with account suspension/deletion.
         current = connection.execute("SELECT id, role, status FROM users WHERE id = %s FOR UPDATE", (user["id"],)).fetchone()
         if not current or current["status"] != "Active":
@@ -176,7 +185,7 @@ def search_with_credit(data: CreditSearchRequest, user: dict = Depends(require_c
             raise HTTPException(status_code=409, detail="Start a new search when changing your search conditions")
         balance = 0 if unlimited else balance_for(connection, user["id"])
         if not unlimited and not prior and balance < 1:
-            raise HTTPException(status_code=402, detail="You need a search credit. Subscribe via WhatsApp to purchase credits.")
+            raise HTTPException(status_code=402, detail="You need a search credit to view full details.")
         max_id = prior["max_property_id"] if prior else connection.execute("SELECT COALESCE(MAX(id), 0) AS max_id FROM properties").fetchone()["max_id"]
         conditions.append("id <= %s")
         values.append(max_id)
@@ -186,12 +195,12 @@ def search_with_credit(data: CreditSearchRequest, user: dict = Depends(require_c
         # A new search always starts on its first page, preventing paid blind skips.
         if not prior and data.before_id is not None and not unlimited:
             raise HTTPException(status_code=409, detail="Start your search from its first page")
-        rows = connection.execute(
+        rows = fetch_property_rows(connection,
             "SELECT id, owner_name, phone_01, phone_02, ic_number, "
             "address, remark, created_by, updated_by, created_at, updated_at "
-            "FROM properties WHERE " + " AND ".join(conditions) + " ORDER BY id DESC LIMIT %s",
+            "FROM properties WHERE " + " AND ".join(conditions) + " ORDER BY " + search_order_clause(data.search, data.filters.model_dump_json() if data.filters else None) + " LIMIT %s",
             (*values, data.limit + 1),
-        ).fetchall()
+        )
         charged = False
         # Only a new search with matches costs a credit. Empty results do not
         # create a paid-search record; query failures also never consume credits.
@@ -201,7 +210,7 @@ def search_with_credit(data: CreditSearchRequest, user: dict = Depends(require_c
                 "WHERE id = %s AND credit_balance > 0 RETURNING credit_balance AS balance", (user["id"],),
             ).fetchone()
             if not updated:
-                raise HTTPException(status_code=402, detail="You need a search credit. Subscribe via WhatsApp to purchase credits.")
+                raise HTTPException(status_code=402, detail="You need a search credit to view full details.")
             balance = updated["balance"]
             connection.execute(
                 "INSERT INTO credit_searches (request_id, user_id, query_hash, max_property_id) VALUES (%s, %s, %s, %s)",

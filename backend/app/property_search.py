@@ -1,10 +1,51 @@
 """Validated, literal search conditions. Column names never come from raw SQL input."""
+import re
 from typing import Literal
 
+import psycopg
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 SEARCH_FIELDS = ("owner_name", "address", "phone_01", "phone_02", "ic_number", "remark")
+
+
+def fetch_property_rows(connection, query: str, values: tuple) -> list[dict]:
+    expression_order = "ORDER BY (id + 0) DESC"
+    if expression_order not in query:
+        return connection.execute(query, values).fetchall()
+    try:
+        # Common clues often find a page immediately using the PK. Give that
+        # plan a small execution budget instead of sorting millions of matches.
+        # Always roll back this read-only savepoint to restore the outer 15s
+        # timeout. A cancelled attempt must not abort the credit transaction or
+        # release its user lock, which was acquired before this savepoint.
+        with connection.transaction(force_rollback=True):
+            connection.execute("SET LOCAL statement_timeout = '250ms'")
+            return connection.execute(
+                query.replace(expression_order, "ORDER BY id DESC"), values
+            ).fetchall()
+    except psycopg.errors.QueryCanceled:
+        # Rare clues cannot walk the PK indefinitely. Retry the same literal
+        # predicate/cursor with a plan that can filter using the GIN indexes.
+        return connection.execute(query, values).fetchall()
+
+
+def search_order_clause(search: str | None, filters: str | None = None) -> str:
+    # An indexable clue can still be rare (including a single phone/IC/name).
+    # Avoid walking the PK to satisfy LIMIT before finding those matches.
+    # This permits a filter-first plan; it does not force an index or guarantee
+    # cheap searches for common fragments. Keep normal paging when no narrowing
+    # trigram is available, especially one-character OR branches.
+    def indexable(value):
+        return bool(re.search(r"[^\W_]{3}", value))
+    narrowed = bool(search and indexable(search))
+    if filters:
+        builder = SearchBuilder.model_validate_json(filters)  # already validated by builder_clause
+        clues = [indexable(row.value) for row in builder.conditions]
+        narrowed = narrowed or (any(clues) if builder.match == "all" else all(clues))
+    if narrowed:
+        return "(id + 0) DESC"
+    return "id DESC"
 
 
 def validate_clue(value: str, operator: str = "contains") -> str:
