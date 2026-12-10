@@ -52,7 +52,7 @@ function SignedInBrowser({ adminMode }: { adminMode: boolean }) {
         const token = await getToken();
         if (!token || controller.signal.aborted) return;
         const total = await loadPropertyTotal(token, controller.signal);
-        if (!controller.signal.aborted) { setTotalProperties(total); setTotalError(false); }
+        if (!controller.signal.aborted) { setTotalProperties(total); setTotalError(total === null); }
       } catch {
         if (!controller.signal.aborted) setTotalError(true);
       }
@@ -138,6 +138,7 @@ function SignedInBrowser({ adminMode }: { adminMode: boolean }) {
     const error = searchClueError(search);
     if (error) { setNotice(error); return; }
     setNotice(null);
+    setBuilderReset((value) => value + 1);
     startSearch({ ...filters, search: search.trim(), builder: null });
   }
   const data = result && "data" in result ? result.data : null;
@@ -151,7 +152,7 @@ function SignedInBrowser({ adminMode }: { adminMode: boolean }) {
       <span className="property-credit-divider" aria-hidden="true" />
       <strong>{balance.toLocaleString()}</strong>
     </div>}</div>}
-    {data?.mode === "admin" && adminMode && <div className="admin-property-toolbar"><div><span className="eyebrow">PROPERTY MANAGEMENT</span><div className="admin-property-total">Total properties <strong>{totalError ? "Unavailable" : totalProperties === null ? "…" : totalProperties.toLocaleString("en-MY")}</strong></div><p>{totalError ? "Refresh to reload the total count. " : ""}Use the actions in each row to edit or delete a record.</p></div><button className="button button-primary" disabled={!!editor} onClick={() => openEditor("edit", null)}>+ Add property</button></div>}
+    {data?.mode === "admin" && adminMode && <div className="admin-property-toolbar"><div><span className="eyebrow">PROPERTY MANAGEMENT</span><div className="admin-property-total">Estimated total properties <strong>{totalError ? "Unavailable" : totalProperties === null ? "…" : totalProperties.toLocaleString("en-MY")}</strong></div><p>{totalError ? "Estimate unavailable. " : ""}Approximate count from database statistics; recent changes may take time to appear. Use the actions in each row to edit or delete a record.</p></div><button className="button button-primary" disabled={!!editor} onClick={() => openEditor("edit", null)}>+ Add property</button></div>}
     {notice && <p className="form-success" role="status">{notice}</p>}
     {adminMode && editor && data?.mode === "admin" && <div className="property-editor-anchor" ref={editorPanel}>{editor.kind === "edit" ? <PropertyForm key={editor.property?.id ?? "new"} property={editor.property} busy={saving} error={saveError} onSave={(details) => { void changeProperty(details); }} onCancel={() => { setEditor(null); setSaveError(null); }} /> : <section className="property-editor property-delete" aria-labelledby="delete-property-title"><span className="eyebrow">DELETE RECORD #{editor.property?.id}</span><h2 id="delete-property-title">Delete this property?</h2><p><strong>{editor.property?.owner_name}</strong></p><p>{editor.property?.address || "Address not provided"}</p><p>This permanently removes the record. It cannot be undone.</p>{saveError && <p className="form-error" role="alert">{saveError}</p>}<div className="billing-actions"><button className="button button-danger" disabled={saving} onClick={() => { void changeProperty(); }}>{saving ? "Deleting…" : "Confirm delete"}</button><button className="button button-secondary" disabled={saving} onClick={() => { setEditor(null); setSaveError(null); }}>Cancel</button></div></section>}</div>}
     <SearchBuilder key={builderReset} disabled={!!editor} onApply={(builder) => { setSearch(""); startSearch({ ...filters, search: "", builder }); }} />
