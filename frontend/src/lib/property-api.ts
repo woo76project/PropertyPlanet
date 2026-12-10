@@ -34,21 +34,45 @@ export function searchClueError(value: string): string | null {
   return value.trim().length < 1 ? "Enter at least one character for each search clue." : null;
 }
 
+async function withPropertyDeadline<T>(signal: AbortSignal | undefined, action: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  if (signal?.aborted) throw new DOMException("Request cancelled", "AbortError");
+  const controller = new AbortController();
+  let timedOut = false;
+  const cancel = () => controller.abort();
+  signal?.addEventListener("abort", cancel, { once: true });
+  let rejectAbort: () => void = () => {};
+  const aborted = new Promise<never>((_, reject) => {
+    rejectAbort = () => reject(timedOut
+      ? new PropertyApiError(504, "The property request timed out. Try again or use a more specific clue.")
+      : new DOMException("Request cancelled", "AbortError"));
+    controller.signal.addEventListener("abort", rejectAbort, { once: true });
+  });
+  const timer = setTimeout(() => { timedOut = true; controller.abort(); }, 30_000);
+  try { return await Promise.race([action(controller.signal), aborted]); }
+  finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", cancel);
+    controller.signal.removeEventListener("abort", rejectAbort);
+  }
+}
+
 async function apiGet(token: string, path: string, signal?: AbortSignal, method = "GET", body?: unknown) {
   const base = process.env.NEXT_PUBLIC_API_URL;
   if (!base) throw new Error("The property service has not been configured yet.");
-  const response = await fetch(`${base.replace(/\/$/, "")}${path}`, {
-    method, headers: { Authorization: `Bearer ${token}`, ...(body ? { "Content-Type": "application/json" } : {}) },
-    body: body ? JSON.stringify(body) : undefined,
-    credentials: "omit", cache: "no-store", redirect: "error", signal,
+  return withPropertyDeadline(signal, async (requestSignal) => {
+    const response = await fetch(`${base.replace(/\/$/, "")}${path}`, {
+      method, headers: { Authorization: `Bearer ${token}`, ...(body ? { "Content-Type": "application/json" } : {}) },
+      body: body ? JSON.stringify(body) : undefined,
+      credentials: "omit", cache: "no-store", redirect: "error", signal: requestSignal,
+    });
+    const data = await response.json().catch(() => null);
+    if (!response.ok) {
+      throw new PropertyApiError(response.status, typeof data?.detail === "string" ? data.detail
+        : response.status === 422 ? "Some property details are invalid. Check the form and try again."
+        : "The property service is temporarily unavailable. Please try again.");
+    }
+    return data;
   });
-  const data = await response.json().catch(() => null);
-  if (!response.ok) {
-    throw new PropertyApiError(response.status, typeof data?.detail === "string" ? data.detail
-      : response.status === 422 ? "Some property details are invalid. Check the form and try again."
-      : "The property service is temporarily unavailable. Please try again.");
-  }
-  return data;
 }
 
 function readPage(data: unknown, fullAccess: boolean): PropertyPage {
@@ -124,9 +148,9 @@ export async function loadPropertyPage(token: string, query: PropertyQuery, sign
     unlimited: credits.unlimited, charged: mode === "credit" && data.charged };
 }
 
-export async function loadPropertyTotal(token: string, signal?: AbortSignal): Promise<number> {
+export async function loadPropertyTotal(token: string, signal?: AbortSignal): Promise<number | null> {
   const data = await apiGet(token, "/properties/summary", signal);
-  if (!data || !Number.isSafeInteger(data.total) || data.total < 0) {
+  if (!data || data.estimated !== true || (data.total !== null && (!Number.isSafeInteger(data.total) || data.total < 0))) {
     throw new Error("The total property count could not be loaded.");
   }
   return data.total;
